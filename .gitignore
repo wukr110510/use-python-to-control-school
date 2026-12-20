@@ -1,0 +1,4 @@
+students.json
+students.json.*
+__pycache__/
+*.pyc

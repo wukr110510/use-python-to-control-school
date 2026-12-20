@@ -4,6 +4,8 @@
 数据保存在程序所在目录的 students.json 中。
 """
 
+import copy
+import datetime
 import json
 import math
 import os
@@ -33,6 +35,10 @@ SEX_OPTIONS = ("男", "女")
 MIN_AGE, MAX_AGE = 1, 100
 MIN_SCORE, MAX_SCORE = 0.0, 100.0
 DATA_FILENAME = "students.json"
+MAX_IMPORT_FILE_SIZE = 20 * 1024 * 1024  # Excel 导入文件大小上限（20MB）
+MAX_IMPORT_ROWS = 20000  # 每个 Sheet 的数据行数上限
+MAX_SUBJECT_LENGTH = 50
+MAX_GRADE_LENGTH = 50
 
 
 def get_base_dir():
@@ -97,6 +103,13 @@ def parse_age(value):
     return age
 
 
+def safe_excel_text(value):
+    """导出文本防 Excel 公式注入：以 = + - @ 等开头的文本前置单引号。"""
+    if isinstance(value, str) and value.lstrip()[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
 class Student:
     def __init__(self, student_id, name, age, sex, grade):
         self.student_id = cell_text(student_id)
@@ -110,6 +123,8 @@ class Student:
         subject = cell_text(subject)
         if not subject:
             raise ValueError("科目名称不能为空")
+        if len(subject) > MAX_SUBJECT_LENGTH:
+            raise ValueError(f"科目名称不能超过 {MAX_SUBJECT_LENGTH} 个字符")
         self.scores[subject] = float(score)
 
     def modify_score(self, subject, new_score):
@@ -146,6 +161,9 @@ class StudentManageSystemGUI:
         self.data_file = data_file or os.path.join(get_base_dir(), DATA_FILENAME)
         self.student_list = []
         self.load_warning = ""
+        self._out_of_range_score_count = 0
+        self._lock_file = None
+        self._read_only = not self._acquire_data_lock()
 
         # 初始化数据
         self.load_students()
@@ -153,6 +171,9 @@ class StudentManageSystemGUI:
         # 创建主界面
         self.create_main_interface()
 
+        if self._read_only:
+            self.load_warning = (self.load_warning + "\n" if self.load_warning else "") + \
+                "检测到另一个程序实例正在使用数据文件，本窗口为只读模式，修改不会保存。"
         if self.load_warning:
             # 等主窗口显示后再提示，避免弹窗出现在空白窗口之前
             self.root.after(100, lambda: messagebox.showwarning("数据加载提示", self.load_warning))
@@ -171,12 +192,18 @@ class StudentManageSystemGUI:
             raise ValueError("姓名为空")
 
         age = parse_age(item.get("age"))
+        sex = cell_text(item.get("sex"))
+        if sex not in SEX_OPTIONS:
+            raise ValueError("性别非法")
+        grade = cell_text(item.get("grade"))
+        if len(grade) > MAX_GRADE_LENGTH:
+            raise ValueError("年级过长")
         student = Student(
             student_id=student_id,
             name=name,
             age=age,
-            sex=cell_text(item.get("sex")),
-            grade=cell_text(item.get("grade")),
+            sex=sex,
+            grade=grade,
         )
 
         raw_scores = item.get("scores") or {}
@@ -184,23 +211,57 @@ class StudentManageSystemGUI:
             raise ValueError("成绩数据格式不正确")
         for subject, value in raw_scores.items():
             subject = cell_text(subject)
-            if not subject:
+            if not subject or len(subject) > MAX_SUBJECT_LENGTH:
                 continue
             try:
-                # 读取历史数据时不做 0-100 范围限制，避免旧数据被静默丢弃
-                student.scores[subject] = parse_number(value)
+                # 历史越界成绩保留并计数提示，导出/再导入也不会静默丢弃
+                score = parse_number(value)
+                if not (MIN_SCORE <= score <= MAX_SCORE):
+                    self._out_of_range_score_count += 1
+                student.scores[subject] = score
             except ValueError:
                 continue
         return student
 
-    def _backup_broken_data(self):
-        """数据文件损坏时做一份备份，防止后续保存把原数据彻底覆盖。"""
-        backup_path = self.data_file + ".bak"
+    def _acquire_data_lock(self):
+        """对数据文件加排他锁，防止多开实例互相覆盖；失败时进入只读模式。"""
         try:
-            shutil.copy2(self.data_file, backup_path)
-            return backup_path
+            self._lock_file = open(self.data_file + ".lock", "a+")
+            try:
+                import fcntl
+                fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except ImportError:
+                import msvcrt
+                msvcrt.locking(self._lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
         except Exception:
-            return ""
+            return False
+
+    def _release_data_lock(self):
+        if self._lock_file is not None:
+            try:
+                self._lock_file.close()
+            except Exception:
+                pass
+            self._lock_file = None
+
+    def _timestamped_backup(self, suffix):
+        """生成带时间戳且不覆盖已有文件的备份。"""
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        for index in range(1000):
+            extra = "" if index == 0 else f"-{index}"
+            backup_path = f"{self.data_file}.{suffix}-{stamp}{extra}.bak"
+            if not os.path.exists(backup_path):
+                try:
+                    shutil.copy2(self.data_file, backup_path)
+                    return backup_path
+                except Exception:
+                    return ""
+        return ""
+
+    def _backup_broken_data(self):
+        """数据文件损坏时做一份带时间戳的备份，绝不覆盖旧备份。"""
+        return self._timestamped_backup("broken")
 
     def load_students(self):
         """从JSON文件加载所有学生数据"""
@@ -243,11 +304,23 @@ class StudentManageSystemGUI:
             problems.append(f"跳过 {invalid_count} 条无效记录")
         if duplicate_count:
             problems.append(f"跳过 {duplicate_count} 条重复ID记录")
+        if self._out_of_range_score_count:
+            problems.append(f"保留 {self._out_of_range_score_count} 条超出 "
+                            f"{MIN_SCORE:g}-{MAX_SCORE:g} 的历史成绩（请核对）")
         if problems:
-            self.load_warning = "数据加载完成，但" + "，".join(problems) + "。"
+            backup_hint = ""
+            if invalid_count or duplicate_count:
+                # 下一次保存前先备份原文件，被跳过的记录不会被静默抹掉
+                backup_path = self._timestamped_backup("skipped")
+                if backup_path:
+                    backup_hint = f"\n原数据文件已备份为：{backup_path}"
+            self.load_warning = "数据加载完成，但" + "，".join(problems) + "。" + backup_hint
 
     def save_students(self, show_message=True):
         """保存所有学生数据到JSON文件（先写临时文件再替换，避免写坏原文件）。"""
+        if getattr(self, "_read_only", False):
+            messagebox.showerror("保存失败", "另一个程序实例正在使用数据文件，本窗口为只读模式。")
+            return False
         try:
             data = []
             for student in self.student_list:
@@ -272,6 +345,18 @@ class StudentManageSystemGUI:
         except Exception as e:
             messagebox.showerror("保存失败", f"保存数据失败: {e}")
             return False
+
+    def _snapshot_students(self):
+        return copy.deepcopy(self.student_list)
+
+    def _save_or_rollback(self, snapshot):
+        """保存失败时回滚内存数据，返回是否保存成功。"""
+        if self.save_students(show_message=False):
+            return True
+        self.student_list = snapshot
+        self.update_student_tree()
+        messagebox.showwarning("已回滚", "保存失败，本次修改已撤销，数据未变更。")
+        return False
 
     # ====================== 界面 ======================
     def create_main_interface(self):
@@ -360,6 +445,7 @@ class StudentManageSystemGUI:
 
     def on_close(self):
         """关闭程序（数据在每次增删改时已自动保存）"""
+        self._release_data_lock()
         self.root.destroy()
 
     # ====================== 列表与查找 ======================
@@ -414,9 +500,9 @@ class StudentManageSystemGUI:
                 if keyword in student.name.lower()]
 
     def generate_student_id(self):
-        """生成一个未被占用的8位学生ID"""
+        """生成一个未被占用的12位学生ID（旧8位ID仍可正常使用）"""
         while True:
-            student_id = str(uuid.uuid4())[:8]
+            student_id = uuid.uuid4().hex[:12]
             if not self.find_student_by_id(student_id):
                 return student_id
 
@@ -471,14 +557,17 @@ class StudentManageSystemGUI:
                     messagebox.showerror("输入错误", "请选择性别", parent=add_window)
                     return
                 grade = grade_entry.get().strip()
+                if len(grade) > MAX_GRADE_LENGTH:
+                    messagebox.showerror("输入错误", f"年级不能超过 {MAX_GRADE_LENGTH} 个字符", parent=add_window)
+                    return
 
                 # 生成唯一ID
                 student_id = self.generate_student_id()
+                snapshot = self._snapshot_students()
                 stu = Student(student_id, name, age, sex, grade)
                 self.student_list.append(stu)
-
-                # 保存并更新界面（内部保存不再额外弹“保存成功”，避免连续弹窗）
-                self.save_students(show_message=False)
+                if not self._save_or_rollback(snapshot):
+                    return
                 self.update_student_tree()
 
                 messagebox.showinfo("添加成功", f"成功添加学生 {name} (ID: {student_id})", parent=add_window)
@@ -529,7 +618,8 @@ class StudentManageSystemGUI:
         sex_var = tk.StringVar()
         sex_comb = ttk.Combobox(modify_window, width=28, textvariable=sex_var, state="readonly")
         sex_comb["values"] = SEX_OPTIONS
-        sex_var.set(student.sex if student.sex in SEX_OPTIONS else SEX_OPTIONS[0])
+        # 历史性别非法时不默认改成“男”，要求用户重新选择
+        sex_var.set(student.sex if student.sex in SEX_OPTIONS else "")
         sex_comb.grid(row=3, column=1, padx=10, pady=10)
 
         ttk.Label(modify_window, text="年级:").grid(row=4, column=0, padx=10, pady=10, sticky=tk.W)
@@ -556,17 +646,20 @@ class StudentManageSystemGUI:
                     messagebox.showerror("输入错误", "请选择性别", parent=modify_window)
                     return
                 new_grade = grade_entry.get().strip()
+                if len(new_grade) > MAX_GRADE_LENGTH:
+                    messagebox.showerror("输入错误", f"年级不能超过 {MAX_GRADE_LENGTH} 个字符", parent=modify_window)
+                    return
 
+                snapshot = self._snapshot_students()
                 # 更新学生信息
                 student.name = new_name
                 student.age = new_age
                 student.sex = new_sex
                 student.grade = new_grade
 
-                # 保存并更新界面
-                self.save_students(show_message=False)
+                if not self._save_or_rollback(snapshot):
+                    return
                 self.update_student_tree()
-
                 messagebox.showinfo("修改成功", "学生信息已更新", parent=modify_window)
                 modify_window.destroy()
             except ValueError as e:
@@ -590,12 +683,14 @@ class StudentManageSystemGUI:
 
         # 确认删除
         if messagebox.askyesno("确认删除", f"确定要删除学生 {student_name} 吗？"):
+            snapshot = self._snapshot_students()
             try:
                 self.student_list.remove(student)
             except ValueError:
                 messagebox.showerror("错误", "未找到该学生")
                 return
-            self.save_students(show_message=False)
+            if not self._save_or_rollback(snapshot):
+                return
             self.update_student_tree()
             messagebox.showinfo("删除成功", f"学生 {student_name} 已被删除")
 
@@ -667,18 +762,19 @@ class StudentManageSystemGUI:
 
     def manage_scores_gui(self):
         """成绩管理GUI界面"""
-        # 获取选中的学生或输入学生ID
-        student_id = simpledialog.askstring("成绩管理", "请输入学生ID:", parent=self.root)
-        if student_id is None:
-            return
-        student_id = student_id.strip()
-        if not student_id:
-            return
-
-        student = self.find_student_by_id(student_id)
-        if not student:
-            messagebox.showerror("错误", "未找到该学生")
-            return
+        # 优先使用主列表选中的学生，未选中时才要求输入ID
+        student = self._get_selected_student()
+        if student is None:
+            student_id = simpledialog.askstring("成绩管理", "请输入学生ID:", parent=self.root)
+            if student_id is None:
+                return
+            student_id = student_id.strip()
+            if not student_id:
+                return
+            student = self.find_student_by_id(student_id)
+            if not student:
+                messagebox.showerror("错误", "未找到该学生")
+                return
 
         # 创建成绩管理窗口
         score_window = tk.Toplevel(self.root)
@@ -743,8 +839,11 @@ class StudentManageSystemGUI:
                 messagebox.showerror("错误", f"分数无效：{e}", parent=score_window)
                 return
 
+            snapshot = self._snapshot_students()
             student.add_score(subject, score)
-            self.save_students(show_message=False)
+            if not self._save_or_rollback(snapshot):
+                score_window.destroy()
+                return
             update_score_tree()
             messagebox.showinfo("成功", f"{subject}成绩已添加", parent=score_window)
 
@@ -774,8 +873,11 @@ class StudentManageSystemGUI:
                 messagebox.showerror("错误", f"分数无效：{e}", parent=score_window)
                 return
 
+            snapshot = self._snapshot_students()
             if student.modify_score(subject, new_score):
-                self.save_students(show_message=False)
+                if not self._save_or_rollback(snapshot):
+                    score_window.destroy()
+                    return
                 update_score_tree()
                 messagebox.showinfo("成功", f"{subject}成绩已更新", parent=score_window)
 
@@ -792,8 +894,11 @@ class StudentManageSystemGUI:
                 return
 
             if messagebox.askyesno("确认删除", f"确定要删除{subject}的成绩吗？", parent=score_window):
+                snapshot = self._snapshot_students()
                 if student.delete_score(subject):
-                    self.save_students(show_message=False)
+                    if not self._save_or_rollback(snapshot):
+                        score_window.destroy()
+                        return
                     update_score_tree()
                     messagebox.showinfo("成功", f"{subject}成绩已删除", parent=score_window)
 
@@ -949,6 +1054,8 @@ class StudentManageSystemGUI:
                 if sex not in SEX_OPTIONS:
                     raise ValueError("性别非法")
                 grade = cell_text(values[4])
+                if len(grade) > MAX_GRADE_LENGTH:
+                    raise ValueError("年级过长")
             except (TypeError, ValueError):
                 invalid_count += 1
                 continue
@@ -971,9 +1078,16 @@ class StudentManageSystemGUI:
 
     @staticmethod
     def _parse_import_scores(worksheet):
-        """解析“学生成绩”Sheet，返回 (成绩记录列表, 无效行数)。"""
-        scores = []
+        """解析“学生成绩”Sheet。
+
+        返回 (成绩记录, 无效行数, 重复行数, 越界成绩数)。同一学生同一科目
+        重复出现时只保留最后一行；越界历史成绩接受导入并计数提示，
+        保证导出后再导入不静默丢数据。
+        """
+        score_map = {}
         invalid_count = 0
+        duplicate_count = 0
+        out_of_range_count = 0
 
         for row in worksheet.iter_rows(min_row=2, values_only=True):
             values = list(row) + [None] * 3
@@ -986,14 +1100,21 @@ class StudentManageSystemGUI:
             try:
                 if not student_id or not subject:
                     raise ValueError("学生ID或科目为空")
-                score = parse_score(values[2])
+                if len(subject) > MAX_SUBJECT_LENGTH:
+                    raise ValueError("科目名称过长")
+                score = parse_number(values[2])
             except (TypeError, ValueError):
                 invalid_count += 1
                 continue
 
-            scores.append((student_id, subject, score))
+            if not (MIN_SCORE <= score <= MAX_SCORE):
+                out_of_range_count += 1
+            key = (student_id, subject)
+            if key in score_map:
+                duplicate_count += 1
+            score_map[key] = (student_id, subject, score)
 
-        return scores, invalid_count
+        return list(score_map.values()), invalid_count, duplicate_count, out_of_range_count
 
     def export_blank_template(self):
         """导出规定格式的空白Excel模板"""
@@ -1069,11 +1190,11 @@ class StudentManageSystemGUI:
 
             # 写入学生数据
             for row_idx, student in enumerate(self.student_list, 2):
-                ws_info.cell(row=row_idx, column=1, value=student.student_id)
-                ws_info.cell(row=row_idx, column=2, value=student.name)
+                ws_info.cell(row=row_idx, column=1, value=safe_excel_text(student.student_id))
+                ws_info.cell(row=row_idx, column=2, value=safe_excel_text(student.name))
                 ws_info.cell(row=row_idx, column=3, value=student.age)
-                ws_info.cell(row=row_idx, column=4, value=student.sex)
-                ws_info.cell(row=row_idx, column=5, value=student.grade)
+                ws_info.cell(row=row_idx, column=4, value=safe_excel_text(student.sex))
+                ws_info.cell(row=row_idx, column=5, value=safe_excel_text(student.grade))
 
             # 2. 学生成绩Sheet
             ws_score = wb.create_sheet("学生成绩")
@@ -1088,8 +1209,8 @@ class StudentManageSystemGUI:
             score_count = 0
             for student in self.student_list:
                 for subject, score in student.scores.items():
-                    ws_score.cell(row=row_idx, column=1, value=student.student_id)
-                    ws_score.cell(row=row_idx, column=2, value=subject)
+                    ws_score.cell(row=row_idx, column=1, value=safe_excel_text(student.student_id))
+                    ws_score.cell(row=row_idx, column=2, value=safe_excel_text(subject))
                     ws_score.cell(row=row_idx, column=3, value=score)
                     row_idx += 1
                     score_count += 1
@@ -1119,10 +1240,18 @@ class StudentManageSystemGUI:
         if not file_path:
             return
 
+        try:
+            if os.path.getsize(file_path) > MAX_IMPORT_FILE_SIZE:
+                messagebox.showerror("导入失败", "Excel文件超过 20MB 上限，已取消导入。")
+                return
+        except OSError as e:
+            messagebox.showerror("导入失败", f"读取Excel文件失败: {e}")
+            return
+
         wb = None
         try:
             # 加载工作簿
-            wb = load_workbook(file_path, data_only=True)
+            wb = load_workbook(file_path, data_only=True, read_only=True)
 
             # 校验Sheet是否存在
             required_sheets = ["学生信息", "学生成绩"]
@@ -1140,9 +1269,13 @@ class StudentManageSystemGUI:
             if not self._check_sheet_header(ws_score, SCORE_HEADERS, "学生成绩"):
                 return
 
+            if ws_info.max_row > MAX_IMPORT_ROWS + 1 or ws_score.max_row > MAX_IMPORT_ROWS + 1:
+                messagebox.showerror("导入失败", f"Excel数据行数超过 {MAX_IMPORT_ROWS} 行上限，已取消导入。")
+                return
+
             # 先把数据全部解析到临时列表：解析失败时不会影响系统里已有的数据
             student_rows, invalid_students = self._parse_import_students(ws_info)
-            score_rows, invalid_scores = self._parse_import_scores(ws_score)
+            score_rows, invalid_scores, duplicate_scores, out_of_range_scores = self._parse_import_scores(ws_score)
         except Exception as e:
             messagebox.showerror("导入失败", f"读取Excel文件失败: {e}")
             return
@@ -1154,10 +1287,12 @@ class StudentManageSystemGUI:
                 except Exception:
                     pass
 
+        snapshot = self._snapshot_students()
         import_count = 0
         overwrite_count = 0
         skip_count = 0
         score_import_count = 0
+        score_overwrite_count = 0
         score_skip_count = 0
         student_map = {}
 
@@ -1193,18 +1328,37 @@ class StudentManageSystemGUI:
             student_map[student_id] = student
             import_count += 1
 
-        # 2. 写入学生成绩
+        # 2. 写入学生成绩：覆盖已有分数前先统一询问
+        conflicts = []
+        for student_id, subject, score in score_rows:
+            student = student_map.get(student_id) or self.find_student_by_id(student_id)
+            if student and subject in student.scores and student.scores[subject] != score:
+                conflicts.append((student_id, subject))
+        overwrite_scores = True
+        if conflicts:
+            overwrite_scores = messagebox.askyesno(
+                "覆盖成绩",
+                f"有 {len(conflicts)} 条成绩将覆盖已有分数，是否覆盖？\n"
+                "选择“否”将跳过这些成绩，其余成绩正常导入。",
+                parent=self.root)
         for student_id, subject, score in score_rows:
             student = student_map.get(student_id) or self.find_student_by_id(student_id)
             if not student:
                 score_skip_count += 1
                 continue
+            if subject in student.scores and student.scores[subject] != score:
+                if not overwrite_scores:
+                    score_skip_count += 1
+                    continue
+                score_overwrite_count += 1
             student.add_score(subject, score)
             score_import_count += 1
 
-        # 有变化才保存并刷新界面
+        # 有变化才保存；保存失败回滚全部导入，不提示成功
         if import_count or overwrite_count or score_import_count:
-            self.save_students(show_message=False)
+            if not self._save_or_rollback(snapshot):
+                messagebox.showerror("导入失败", "保存失败，本次导入已全部撤销。")
+                return
             self.update_student_tree()
 
         # 导入结果提示
@@ -1213,8 +1367,9 @@ class StudentManageSystemGUI:
             f"- 新增学生: {import_count} 名\n"
             f"- 覆盖更新: {overwrite_count} 名\n"
             f"- 跳过学生: {skip_count} 条（另有 {invalid_students} 条数据无效）\n"
-            f"- 成功导入成绩: {score_import_count} 条\n"
-            f"- 跳过成绩: {score_skip_count} 条（另有 {invalid_scores} 条数据无效）"
+            f"- 成功导入成绩: {score_import_count} 条（其中覆盖已有分数 {score_overwrite_count} 条）\n"
+            f"- 跳过成绩: {score_skip_count} 条（另有 {invalid_scores} 条数据无效、"
+            f"{duplicate_scores} 条文件内重复已去重、{out_of_range_scores} 条越界成绩已保留请核对）"
         )
         messagebox.showinfo("导入结果", result_msg)
 
