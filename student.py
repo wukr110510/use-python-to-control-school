@@ -16,18 +16,11 @@ import uuid
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
 
-try:
-    import openpyxl
-    from openpyxl import Workbook, load_workbook
-    from openpyxl.styles import Font
-    from openpyxl.utils import get_column_letter
-    OPENPYXL_AVAILABLE = True
-    OPENPYXL_IMPORT_ERROR = ""
-except ImportError as exc:  # 缺少 openpyxl 时不再直接崩溃，改为提示安装
-    openpyxl = None
-    Workbook = load_workbook = Font = get_column_letter = None
-    OPENPYXL_AVAILABLE = False
-    OPENPYXL_IMPORT_ERROR = str(exc)
+# openpyxl 懒加载：启动时不导入，首次使用 Excel 功能时才加载，缩短启动时间
+openpyxl = None
+Workbook = load_workbook = Font = get_column_letter = None
+OPENPYXL_AVAILABLE = None  # None=尚未尝试导入
+OPENPYXL_IMPORT_ERROR = ""
 
 INFO_HEADERS = ["学生ID", "姓名", "年龄", "性别", "年级"]
 SCORE_HEADERS = ["学生ID", "科目", "分数"]
@@ -58,6 +51,8 @@ def cell_text(value):
     """把单元格/JSON 中的值安全地转成去掉首尾空白的字符串。"""
     if value is None:
         return ""
+    if isinstance(value, str):
+        return value.strip()
     if isinstance(value, bool):
         return str(value)
     if isinstance(value, float):
@@ -113,11 +108,20 @@ def safe_excel_text(value):
 class Student:
     def __init__(self, student_id, name, age, sex, grade):
         self.student_id = cell_text(student_id)
-        self.name = cell_text(name)
+        self.name = cell_text(name)  # setter 同步维护 _name_lower 搜索缓存
         self.age = age
         self.sex = sex
         self.grade = grade
         self.scores = {}  # 存储学生成绩
+
+    @property
+    def name(self):
+        return self._name
+
+    @name.setter
+    def name(self, value):
+        self._name = value
+        self._name_lower = value.lower() if isinstance(value, str) else ""
 
     def add_score(self, subject, score):
         subject = cell_text(subject)
@@ -160,6 +164,8 @@ class StudentManageSystemGUI:
         # 数据文件固定放在程序所在目录，避免因“当前工作目录”不同而读写到别的文件
         self.data_file = data_file or os.path.join(get_base_dir(), DATA_FILENAME)
         self.student_list = []
+        self._student_by_id = {}  # ID -> Student 索引，查找 O(1)
+        self._dirty = False  # 数据是否有未保存修改，无修改时保存直接跳过写盘
         self.load_warning = ""
         self._out_of_range_score_count = 0
         self._lock_file = None
@@ -266,6 +272,8 @@ class StudentManageSystemGUI:
     def load_students(self):
         """从JSON文件加载所有学生数据"""
         self.student_list = []
+        self._student_by_id = {}
+        self._dirty = False
         self.load_warning = ""
 
         if not os.path.exists(self.data_file):
@@ -294,10 +302,11 @@ class StudentManageSystemGUI:
             except (TypeError, ValueError):
                 invalid_count += 1
                 continue
-            if self.find_student_by_id(student.student_id):
+            if student.student_id in self._student_by_id:
                 duplicate_count += 1
                 continue
             self.student_list.append(student)
+            self._student_by_id[student.student_id] = student
 
         problems = []
         if invalid_count:
@@ -321,6 +330,11 @@ class StudentManageSystemGUI:
         if getattr(self, "_read_only", False):
             messagebox.showerror("保存失败", "另一个程序实例正在使用数据文件，本窗口为只读模式。")
             return False
+        # 无修改且数据文件还在时跳过全量重写（手动点“保存数据”不再白写一遍）
+        if not getattr(self, "_dirty", True) and os.path.exists(self.data_file):
+            if show_message:
+                messagebox.showinfo("保存成功", f"数据已保存到:\n{self.data_file}")
+            return True
         try:
             data = []
             for student in self.student_list:
@@ -338,6 +352,7 @@ class StudentManageSystemGUI:
             with open(temp_file, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
             os.replace(temp_file, self.data_file)
+            self._dirty = False
 
             if show_message:
                 messagebox.showinfo("保存成功", f"数据已保存到:\n{self.data_file}")
@@ -347,13 +362,26 @@ class StudentManageSystemGUI:
             return False
 
     def _snapshot_students(self):
+        """全量快照（仅批量导入用）；单条增删改用定向回滚，避免 deepcopy 整个列表。"""
         return copy.deepcopy(self.student_list)
 
+    def _rebuild_index(self):
+        self._student_by_id = {s.student_id: s for s in self.student_list}
+
     def _save_or_rollback(self, snapshot):
-        """保存失败时回滚内存数据，返回是否保存成功。"""
+        """保存失败时回滚内存数据，返回是否保存成功。
+
+        snapshot 可以是全量列表快照（导入），也可以是定向回滚函数（单条操作）。
+        """
+        self._dirty = True
         if self.save_students(show_message=False):
             return True
-        self.student_list = snapshot
+        if callable(snapshot):
+            snapshot()
+        else:
+            self.student_list = snapshot
+        self._rebuild_index()
+        self._dirty = False  # 文件仍是修改前状态
         self.update_student_tree()
         messagebox.showwarning("已回滚", "保存失败，本次修改已撤销，数据未变更。")
         return False
@@ -441,6 +469,7 @@ class StudentManageSystemGUI:
 
         # 初始化树形视图
         self._tree_students = {}
+        self._tree_values = {}
         self.update_student_tree()
 
     def on_close(self):
@@ -450,27 +479,43 @@ class StudentManageSystemGUI:
 
     # ====================== 列表与查找 ======================
     def update_student_tree(self):
-        """更新学生列表树形视图"""
-        # 清空现有内容
-        for item in self.tree.get_children():
-            self.tree.delete(item)
+        """增量更新学生列表：只增删改变化的行，不再全量重建。
 
-        # 用 iid 记录行与学生对象的对应关系：
-        # Treeview 的 values 经过 Tcl 转换后可能变成 int（例如纯数字ID），
-        # 直接比较会导致“修改/删除”找不到学生。
-        self._tree_students = {}
+        行 iid 用学生ID（带前缀），Treeview values 经 Tcl 转换后可能变 int，
+        因此仍用 _tree_students 映射行与学生对象，比较时统一转字符串。
+        """
+        if not hasattr(self, "_tree_students"):
+            self._tree_students = {}
+        if not hasattr(self, "_tree_values"):
+            self._tree_values = {}  # iid -> 上次写入的行值缓存
+        desired = {}
+        for student in self.student_list:
+            desired[f"s_{student.student_id}"] = student
+        # 删除已不存在的行
+        for iid in list(self._tree_students):
+            if iid not in desired:
+                self.tree.delete(iid)
+                del self._tree_students[iid]
+                self._tree_values.pop(iid, None)
+        # 新增/更新/调整顺序（无变化时零次 Tk 操作）
+        current = list(self.tree.get_children())
         for index, student in enumerate(self.student_list):
-            iid = f"student_{index}"
-            self.tree.insert("", tk.END, iid=iid, values=(
-                student.student_id,
-                student.name,
-                student.age,
-                student.sex,
-                student.grade
-            ))
+            iid = f"s_{student.student_id}"
+            values = (student.student_id, student.name, student.age,
+                      student.sex, student.grade)
+            if iid not in self._tree_students:
+                self.tree.insert("", index, iid=iid, values=values)
+                current.insert(index, iid)
+                self._tree_values[iid] = values
+            else:
+                if self._tree_values.get(iid) != values:
+                    self.tree.item(iid, values=values)
+                    self._tree_values[iid] = values
+                if index < len(current) and current[index] != iid:
+                    self.tree.move(iid, "", index)
+                    current.remove(iid)
+                    current.insert(index, iid)
             self._tree_students[iid] = student
-
-        # 更新状态栏
         self.status_var.set(f"当前共有 {len(self.student_list)} 名学生")
 
     def _get_selected_student(self):
@@ -485,8 +530,11 @@ class StudentManageSystemGUI:
         target = cell_text(student_id)
         if not target:
             return None
-        for student in self.student_list:
-            if cell_text(student.student_id) == target:
+        index = getattr(self, "_student_by_id", None)
+        if index is not None:
+            return index.get(target)
+        for student in self.student_list:  # 索引未建时的兜底
+            if student.student_id == target:
                 return student
         return None
 
@@ -497,13 +545,13 @@ class StudentManageSystemGUI:
             return []
         keyword = keyword.lower()
         return [student for student in self.student_list
-                if keyword in student.name.lower()]
+                if keyword in student._name_lower]
 
     def generate_student_id(self):
         """生成一个未被占用的12位学生ID（旧8位ID仍可正常使用）"""
         while True:
             student_id = uuid.uuid4().hex[:12]
-            if not self.find_student_by_id(student_id):
+            if student_id not in self._student_by_id:
                 return student_id
 
     # ====================== 增删改查 ======================
@@ -563,10 +611,10 @@ class StudentManageSystemGUI:
 
                 # 生成唯一ID
                 student_id = self.generate_student_id()
-                snapshot = self._snapshot_students()
                 stu = Student(student_id, name, age, sex, grade)
                 self.student_list.append(stu)
-                if not self._save_or_rollback(snapshot):
+                self._student_by_id[student_id] = stu
+                if not self._save_or_rollback(lambda: self.student_list.remove(stu)):
                     return
                 self.update_student_tree()
 
@@ -650,14 +698,16 @@ class StudentManageSystemGUI:
                     messagebox.showerror("输入错误", f"年级不能超过 {MAX_GRADE_LENGTH} 个字符", parent=modify_window)
                     return
 
-                snapshot = self._snapshot_students()
+                old_values = (student.name, student.age, student.sex, student.grade)
+                def rollback_modify():
+                    student.name, student.age, student.sex, student.grade = old_values
                 # 更新学生信息
                 student.name = new_name
                 student.age = new_age
                 student.sex = new_sex
                 student.grade = new_grade
 
-                if not self._save_or_rollback(snapshot):
+                if not self._save_or_rollback(rollback_modify):
                     return
                 self.update_student_tree()
                 messagebox.showinfo("修改成功", "学生信息已更新", parent=modify_window)
@@ -683,13 +733,15 @@ class StudentManageSystemGUI:
 
         # 确认删除
         if messagebox.askyesno("确认删除", f"确定要删除学生 {student_name} 吗？"):
-            snapshot = self._snapshot_students()
             try:
-                self.student_list.remove(student)
+                position = self.student_list.index(student)
             except ValueError:
                 messagebox.showerror("错误", "未找到该学生")
                 return
-            if not self._save_or_rollback(snapshot):
+            del self.student_list[position]
+            self._student_by_id.pop(student.student_id, None)
+            if not self._save_or_rollback(
+                    lambda: self.student_list.insert(position, student)):
                 return
             self.update_student_tree()
             messagebox.showinfo("删除成功", f"学生 {student_name} 已被删除")
@@ -709,12 +761,10 @@ class StudentManageSystemGUI:
         if not keyword:
             return
 
-        target_id = cell_text(keyword)
-        results = []
-        for student in self.student_list:
-            if (keyword.lower() in student.name.lower() or
-                    target_id == cell_text(student.student_id)):
-                results.append(student)
+        keyword_lower = keyword.lower()
+        results = [student for student in self.student_list
+                   if keyword_lower in student._name_lower
+                   or keyword == student.student_id]
 
         if not results:
             messagebox.showinfo("查询结果", "未找到匹配的学生")
@@ -839,9 +889,10 @@ class StudentManageSystemGUI:
                 messagebox.showerror("错误", f"分数无效：{e}", parent=score_window)
                 return
 
-            snapshot = self._snapshot_students()
+            old_scores = dict(student.scores)
             student.add_score(subject, score)
-            if not self._save_or_rollback(snapshot):
+            if not self._save_or_rollback(
+                    lambda: setattr(student, "scores", old_scores)):
                 score_window.destroy()
                 return
             update_score_tree()
@@ -873,9 +924,10 @@ class StudentManageSystemGUI:
                 messagebox.showerror("错误", f"分数无效：{e}", parent=score_window)
                 return
 
-            snapshot = self._snapshot_students()
+            old_scores = dict(student.scores)
             if student.modify_score(subject, new_score):
-                if not self._save_or_rollback(snapshot):
+                if not self._save_or_rollback(
+                        lambda: setattr(student, "scores", old_scores)):
                     score_window.destroy()
                     return
                 update_score_tree()
@@ -894,9 +946,10 @@ class StudentManageSystemGUI:
                 return
 
             if messagebox.askyesno("确认删除", f"确定要删除{subject}的成绩吗？", parent=score_window):
-                snapshot = self._snapshot_students()
+                old_scores = dict(student.scores)
                 if student.delete_score(subject):
-                    if not self._save_or_rollback(snapshot):
+                    if not self._save_or_rollback(
+                            lambda: setattr(student, "scores", old_scores)):
                         score_window.destroy()
                         return
                     update_score_tree()
@@ -1003,7 +1056,21 @@ class StudentManageSystemGUI:
         return [cell_text(value) for value in values]
 
     def _require_openpyxl(self):
-        """检查 Excel 依赖是否可用，缺失时给出可操作的提示。"""
+        """检查 Excel 依赖是否可用（首次调用时才真正导入 openpyxl）。"""
+        global openpyxl, Workbook, load_workbook, Font, get_column_letter
+        global OPENPYXL_AVAILABLE, OPENPYXL_IMPORT_ERROR
+        if OPENPYXL_AVAILABLE is None:
+            try:
+                import openpyxl as _openpyxl
+                from openpyxl import Workbook as _Workbook, load_workbook as _load
+                from openpyxl.styles import Font as _Font
+                from openpyxl.utils import get_column_letter as _letter
+                openpyxl, Workbook, load_workbook = _openpyxl, _Workbook, _load
+                Font, get_column_letter = _Font, _letter
+                OPENPYXL_AVAILABLE = True
+            except ImportError as exc:  # 缺少 openpyxl 时提示安装，不崩溃
+                OPENPYXL_AVAILABLE = False
+                OPENPYXL_IMPORT_ERROR = str(exc)
         if OPENPYXL_AVAILABLE:
             return True
         messagebox.showerror(
@@ -1038,13 +1105,12 @@ class StudentManageSystemGUI:
         index_by_id = {}
 
         for row in worksheet.iter_rows(min_row=2, values_only=True):
-            values = list(row) + [None] * 5
+            values = (list(row) + [None] * 5)[:5]
+            # 整行为空：跳过，不算错误（原始值快速判断，避免逐格转换）
+            if all(v is None or (isinstance(v, str) and not v.strip()) for v in values):
+                continue
             student_id = cell_text(values[0])
             name = cell_text(values[1])
-
-            # 整行为空：跳过，不算错误
-            if not any(cell_text(value) for value in values[:5]):
-                continue
 
             try:
                 if not student_id or not name:
@@ -1090,7 +1156,7 @@ class StudentManageSystemGUI:
         out_of_range_count = 0
 
         for row in worksheet.iter_rows(min_row=2, values_only=True):
-            values = list(row) + [None] * 3
+            values = (list(row) + [None] * 3)[:3]
             student_id = cell_text(values[0])
             subject = cell_text(values[1])
 
@@ -1188,13 +1254,15 @@ class StudentManageSystemGUI:
                 cell.font = Font(bold=True)
                 ws_info.column_dimensions[get_column_letter(col_idx)].width = 15
 
-            # 写入学生数据
-            for row_idx, student in enumerate(self.student_list, 2):
-                ws_info.cell(row=row_idx, column=1, value=safe_excel_text(student.student_id))
-                ws_info.cell(row=row_idx, column=2, value=safe_excel_text(student.name))
-                ws_info.cell(row=row_idx, column=3, value=student.age)
-                ws_info.cell(row=row_idx, column=4, value=safe_excel_text(student.sex))
-                ws_info.cell(row=row_idx, column=5, value=safe_excel_text(student.grade))
+            # 写入学生数据（append 顺序追加，比逐格 cell() 定位快）
+            for student in self.student_list:
+                ws_info.append([
+                    safe_excel_text(student.student_id),
+                    safe_excel_text(student.name),
+                    student.age,
+                    safe_excel_text(student.sex),
+                    safe_excel_text(student.grade),
+                ])
 
             # 2. 学生成绩Sheet
             ws_score = wb.create_sheet("学生成绩")
@@ -1205,14 +1273,14 @@ class StudentManageSystemGUI:
                 ws_score.column_dimensions[get_column_letter(col_idx)].width = 15
 
             # 写入成绩数据
-            row_idx = 2
             score_count = 0
             for student in self.student_list:
                 for subject, score in student.scores.items():
-                    ws_score.cell(row=row_idx, column=1, value=safe_excel_text(student.student_id))
-                    ws_score.cell(row=row_idx, column=2, value=safe_excel_text(subject))
-                    ws_score.cell(row=row_idx, column=3, value=score)
-                    row_idx += 1
+                    ws_score.append([
+                        safe_excel_text(student.student_id),
+                        safe_excel_text(subject),
+                        score,
+                    ])
                     score_count += 1
 
             # 保存文件
@@ -1325,6 +1393,7 @@ class StudentManageSystemGUI:
                 record["grade"],
             )
             self.student_list.append(student)
+            self._student_by_id[student_id] = student
             student_map[student_id] = student
             import_count += 1
 
